@@ -4,6 +4,7 @@
 #include "worker.h"
 #include "reader.h"
 #include "writer.h"
+#include "mmap_pipeline.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -17,12 +18,14 @@
 
 static void print_usage(const char *prog_name)
 {
-    fprintf(stderr, "Usage: %s [-i input_file] [-o output_file] [-w workers] [-q queue_cap] [-b chunk_size]\n", prog_name);
+    fprintf(stderr, "Usage: %s [-i input_file] [-o output_file] [-w workers] [-q queue_cap] [-b chunk_size] [-m csv_path] [-M]\n", prog_name);
     fprintf(stderr, "  -i <path>   Input file path (defaults to stdin)\n");
     fprintf(stderr, "  -o <path>   Output file path (defaults to stdout)\n");
     fprintf(stderr, "  -w <num>    Number of worker threads (default: 4)\n");
     fprintf(stderr, "  -q <cap>    Bounded queue capacity (default: 16)\n");
     fprintf(stderr, "  -b <size>   Chunk buffer size in bytes (default: 65536)\n");
+    fprintf(stderr, "  -m <path>   Export telemetry metrics to CSV file\n");
+    fprintf(stderr, "  -M          Use memory-mapped (mmap) secondary I/O paradigm\n");
 }
 
 static void drain_and_destroy_queue(bounded_queue_t *q)
@@ -44,12 +47,13 @@ int main(int argc, char *argv[])
     const char *input_path = NULL;
     const char *output_path = NULL;
     const char *csv_path = NULL;
+    bool use_mmap = false;
     size_t num_workers = 4;
     size_t queue_cap = 16;
     size_t chunk_size = 65536;
 
     int opt;
-    while ((opt = getopt(argc, argv, "i:o:w:q:b:m:h")) != -1)
+    while ((opt = getopt(argc, argv, "i:o:w:q:b:m:Mh")) != -1)
     {
         switch (opt)
         {
@@ -71,6 +75,9 @@ int main(int argc, char *argv[])
         case 'm':
             csv_path = optarg;
             break;
+        case 'M':
+            use_mmap = true;
+            break;
         case 'h':
         default:
             print_usage(argv[0]);
@@ -82,6 +89,11 @@ int main(int argc, char *argv[])
     {
         fprintf(stderr, "Error: workers, queue_cap, and chunk_size must all be positive.\n");
         return 1;
+    }
+
+    if (use_mmap)
+    {
+        return run_mmap_pipeline(input_path, output_path, num_workers, queue_cap, chunk_size, csv_path);
     }
 
     int fd_in = STDIN_FILENO;

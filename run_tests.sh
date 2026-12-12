@@ -79,6 +79,46 @@ else
     exit 1
 fi
 
+# Test 8: Secondary I/O paradigm (mmap) with telemetry CSV export
+mmap_csv="$TEST_DIR/mmap_telemetry.csv"
+rm -f "$mmap_csv"
+
+run_mmap_check() {
+    local test_name="$1"
+    local input_file="$2"
+    local workers="$3"
+    local q_cap="$4"
+    local chunk_size="$5"
+
+    local output_file="$TEST_DIR/mmap_out.bin"
+    rm -f "$output_file"
+
+    $BIN -M -i "$input_file" -o "$output_file" -w "$workers" -q "$q_cap" -b "$chunk_size" -m "$mmap_csv"
+
+    local in_hash
+    local out_hash
+    in_hash=$(sha256sum "$input_file" | awk '{print $1}')
+    out_hash=$(sha256sum "$output_file" | awk '{print $1}')
+
+    if [ "$in_hash" = "$out_hash" ]; then
+        echo "[PASS] $test_name (W=$workers, Q=$q_cap, B=$chunk_size, Size=$(stat -c%s "$input_file")B)"
+    else
+        echo "[FAIL] $test_name - SHA256 mismatch!"
+        exit 1
+    fi
+}
+
+run_mmap_check "Test 8a: mmap Empty File" "$TEST_DIR/empty.bin" 4 16 65536
+run_mmap_check "Test 8b: mmap Small File" "$TEST_DIR/small.bin" 4 16 65536
+run_mmap_check "Test 8c: mmap Multi-chunk + Backpressure" "$TEST_DIR/multi_chunk.bin" 4 2 4096
+
+if [ -s "$mmap_csv" ] && [ "$(wc -l < "$mmap_csv")" -eq 4 ]; then
+    echo "[PASS] Test 8d: mmap Telemetry CSV Export ($(wc -l < "$mmap_csv") lines)"
+else
+    echo "[FAIL] Test 8d: mmap Telemetry CSV invalid or missing!"
+    exit 1
+fi
+
 echo "=== All Pipeline Tests Passed Successfully! ==="
 
 #!/usr/bin/env bash
