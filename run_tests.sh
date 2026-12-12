@@ -119,6 +119,35 @@ else
     exit 1
 fi
 
+# Test 9: Adversarial mock injectors (-d egress delay, -E short-write/EINTR, -k SIGUSR1)
+run_adv_check() {
+    local test_name="$1"
+    local extra_flags="$2"
+    local input_file="$TEST_DIR/multi_chunk.bin"
+    local output_file="$TEST_DIR/adv_out.bin"
+    rm -f "$output_file"
+
+    # shellcheck disable=SC2086
+    $BIN -i "$input_file" -o "$output_file" -w 4 -q 4 -b 4096 $extra_flags
+
+    local in_hash
+    local out_hash
+    in_hash=$(sha256sum "$input_file" | awk '{print $1}')
+    out_hash=$(sha256sum "$output_file" | awk '{print $1}')
+
+    if [ "$in_hash" = "$out_hash" ]; then
+        echo "[PASS] $test_name ($extra_flags)"
+    else
+        echo "[FAIL] $test_name - SHA256 mismatch!"
+        exit 1
+    fi
+}
+
+run_adv_check "Test 9a: Synthetic Egress Delay" "-d 500"
+run_adv_check "Test 9b: Mock EINTR + Short-Write" "-E"
+run_adv_check "Test 9c: Deterministic SIGUSR1 Worker Termination" "-k 5"
+run_adv_check "Test 9d: Combined Adversarial Faults" "-d 200 -E -k 5"
+
 echo "=== All Pipeline Tests Passed Successfully! ==="
 
 #!/usr/bin/env bash

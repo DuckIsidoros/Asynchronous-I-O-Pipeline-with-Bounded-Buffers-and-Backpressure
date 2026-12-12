@@ -10,6 +10,7 @@ int run_mmap_pipeline(
     size_t num_workers,
     size_t queue_cap,
     size_t chunk_size,
-    const char *csv_path);
+    const char *csv_path,
+    unsigned long egress_delay_us);
 
 #endif

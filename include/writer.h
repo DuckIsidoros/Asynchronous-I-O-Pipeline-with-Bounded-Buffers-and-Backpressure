@@ -10,6 +10,8 @@ typedef struct writer_ctx
     int fd_out;
     bounded_queue_t *in_queue;
     size_t num_workers;
+    unsigned long egress_delay_us;
+    bool mock_short_write;
 } writer_ctx_t;
 
 // Writer thread entry point consuming from queue and writing to fd_out.

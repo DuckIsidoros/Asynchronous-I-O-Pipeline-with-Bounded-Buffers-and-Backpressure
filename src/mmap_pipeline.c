@@ -15,6 +15,8 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <pthread.h>
+#include <time.h>
+#include <errno.h>
 #include <assert.h>
 
 // Context for the mmap reader thread slicing mapped input into queue chunks.
@@ -35,7 +37,23 @@ typedef struct
     size_t chunk_size;
     bounded_queue_t *in_queue;
     size_t num_workers;
+    unsigned long egress_delay_us;
 } mmap_writer_ctx_t;
+
+// Sleep for specified microseconds to simulate slow egress in mmap mode.
+static void mmap_apply_egress_delay(unsigned long delay_us)
+{
+    if (delay_us == 0)
+    {
+        return;
+    }
+    struct timespec ts;
+    ts.tv_sec = (time_t)(delay_us / 1000000UL);
+    ts.tv_nsec = (long)((delay_us % 1000000UL) * 1000UL);
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR)
+    {
+    }
+}
 
 // Reader thread routine copying slices from the mmap input region into q1.
 static void *mmap_reader_thread(void *arg)
@@ -114,6 +132,7 @@ static void *mmap_writer_thread(void *arg)
             continue;
         }
 
+        mmap_apply_egress_delay(ctx->egress_delay_us);
         size_t write_offset = (size_t)chunk->seq_id * ctx->chunk_size;
         assert(write_offset + chunk->size <= ctx->total_size);
         memcpy(ctx->mapped_out + write_offset, chunk->data, chunk->size);
@@ -147,7 +166,8 @@ int run_mmap_pipeline(
     size_t num_workers,
     size_t queue_cap,
     size_t chunk_size,
-    const char *csv_path)
+    const char *csv_path,
+    unsigned long egress_delay_us)
 {
     if (!input_path || strcmp(input_path, "-") == 0 || !output_path || strcmp(output_path, "-") == 0)
     {
@@ -246,6 +266,9 @@ int run_mmap_pipeline(
         worker_contexts[i].in_queue = &q1;
         worker_contexts[i].out_queue = &q2;
         worker_contexts[i].transform = NULL;
+        worker_contexts[i].worker_id = i;
+        worker_contexts[i].num_workers = num_workers;
+        worker_contexts[i].kill_after_chunks = 0;
         pthread_create(&worker_tids[i], NULL, worker_thread, &worker_contexts[i]);
     }
 
@@ -254,7 +277,8 @@ int run_mmap_pipeline(
         .total_size = total_size,
         .chunk_size = chunk_size,
         .in_queue = &q2,
-        .num_workers = num_workers
+        .num_workers = num_workers,
+        .egress_delay_us = egress_delay_us
     };
     pthread_t writer_tid;
     pthread_create(&writer_tid, NULL, mmap_writer_thread, &w_ctx);

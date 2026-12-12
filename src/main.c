@@ -18,7 +18,7 @@
 
 static void print_usage(const char *prog_name)
 {
-    fprintf(stderr, "Usage: %s [-i input_file] [-o output_file] [-w workers] [-q queue_cap] [-b chunk_size] [-m csv_path] [-M]\n", prog_name);
+    fprintf(stderr, "Usage: %s [-i input_file] [-o output_file] [-w workers] [-q queue_cap] [-b chunk_size] [-m csv_path] [-M] [-d delay_us] [-E] [-k chunks]\n", prog_name);
     fprintf(stderr, "  -i <path>   Input file path (defaults to stdin)\n");
     fprintf(stderr, "  -o <path>   Output file path (defaults to stdout)\n");
     fprintf(stderr, "  -w <num>    Number of worker threads (default: 4)\n");
@@ -26,6 +26,9 @@ static void print_usage(const char *prog_name)
     fprintf(stderr, "  -b <size>   Chunk buffer size in bytes (default: 65536)\n");
     fprintf(stderr, "  -m <path>   Export telemetry metrics to CSV file\n");
     fprintf(stderr, "  -M          Use memory-mapped (mmap) secondary I/O paradigm\n");
+    fprintf(stderr, "  -d <us>     Synthetic egress delay per chunk in microseconds (default: 0)\n");
+    fprintf(stderr, "  -E          Enable mock EINTR and short-write fault injection in Writer\n");
+    fprintf(stderr, "  -k <n>      Trigger deterministic SIGUSR1 on worker 0 after n chunks (default: 0)\n");
 }
 
 static void drain_and_destroy_queue(bounded_queue_t *q)
@@ -48,12 +51,15 @@ int main(int argc, char *argv[])
     const char *output_path = NULL;
     const char *csv_path = NULL;
     bool use_mmap = false;
+    bool mock_short_write = false;
+    unsigned long egress_delay_us = 0;
+    size_t kill_after_chunks = 0;
     size_t num_workers = 4;
     size_t queue_cap = 16;
     size_t chunk_size = 65536;
 
     int opt;
-    while ((opt = getopt(argc, argv, "i:o:w:q:b:m:Mh")) != -1)
+    while ((opt = getopt(argc, argv, "i:o:w:q:b:m:Md:Ek:h")) != -1)
     {
         switch (opt)
         {
@@ -78,6 +84,15 @@ int main(int argc, char *argv[])
         case 'M':
             use_mmap = true;
             break;
+        case 'd':
+            egress_delay_us = strtoul(optarg, NULL, 10);
+            break;
+        case 'E':
+            mock_short_write = true;
+            break;
+        case 'k':
+            kill_after_chunks = (size_t)strtoul(optarg, NULL, 10);
+            break;
         case 'h':
         default:
             print_usage(argv[0]);
@@ -91,9 +106,11 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    worker_install_sigusr1_handler();
+
     if (use_mmap)
     {
-        return run_mmap_pipeline(input_path, output_path, num_workers, queue_cap, chunk_size, csv_path);
+        return run_mmap_pipeline(input_path, output_path, num_workers, queue_cap, chunk_size, csv_path, egress_delay_us);
     }
 
     int fd_in = STDIN_FILENO;
@@ -156,13 +173,18 @@ int main(int argc, char *argv[])
         worker_contexts[i].in_queue = &q1;
         worker_contexts[i].out_queue = &q2;
         worker_contexts[i].transform = NULL;
+        worker_contexts[i].worker_id = i;
+        worker_contexts[i].num_workers = num_workers;
+        worker_contexts[i].kill_after_chunks = kill_after_chunks;
         pthread_create(&worker_tids[i], NULL, worker_thread, &worker_contexts[i]);
     }
 
     writer_ctx_t w_ctx = {
         .fd_out = fd_out,
         .in_queue = &q2,
-        .num_workers = num_workers
+        .num_workers = num_workers,
+        .egress_delay_us = egress_delay_us,
+        .mock_short_write = mock_short_write
     };
     pthread_t writer_tid;
     pthread_create(&writer_tid, NULL, writer_thread, &w_ctx);
