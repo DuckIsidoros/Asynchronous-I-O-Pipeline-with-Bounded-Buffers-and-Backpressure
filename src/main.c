@@ -1,26 +1,30 @@
-#include "common.h"
 #include "bounded_queue.h"
+#include "common.h"
+#include "mmap_pipeline.h"
+#include "reader.h"
+#include "sequential.h"
 #include "telemetry.h"
 #include "worker.h"
-#include "reader.h"
 #include "writer.h"
-#include "mmap_pipeline.h"
-#include <stdio.h>
-#include <stdlib.h>
-#include <stdbool.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <pthread.h>
-#include <string.h>
-#include <getopt.h>
 #include <assert.h>
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <getopt.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/resource.h>
+#include <unistd.h>
 
 static void print_usage(const char *prog_name)
 {
-    fprintf(stderr, "Usage: %s [-i input_file] [-o output_file] [-w workers] [-q queue_cap] [-b chunk_size] [-m csv_path] [-M] [-d delay_us] [-E] [-k chunks]\n", prog_name);
+    fprintf(stderr,
+            "Usage: %s [-i input_file] [-o output_file] [-w workers] [-q queue_cap] [-b chunk_size] [-m csv_path] [-M] "
+            "[-d delay_us] [-E] [-k chunks]\n",
+            prog_name);
     fprintf(stderr, "  -i <path>   Input file path (defaults to stdin)\n");
     fprintf(stderr, "  -o <path>   Output file path (defaults to stdout)\n");
     fprintf(stderr, "  -w <num>    Number of worker threads (default: 4)\n");
@@ -28,6 +32,7 @@ static void print_usage(const char *prog_name)
     fprintf(stderr, "  -b <size>   Chunk buffer size in bytes (default: 65536)\n");
     fprintf(stderr, "  -m <path>   Export telemetry metrics to CSV file\n");
     fprintf(stderr, "  -M          Use memory-mapped (mmap) secondary I/O paradigm\n");
+    fprintf(stderr, "  -S          Use sequential blocking baseline mode\n");
     fprintf(stderr, "  -d <us>     Synthetic egress delay per chunk in microseconds (default: 0)\n");
     fprintf(stderr, "  -E          Enable mock EINTR and short-write fault injection in Writer\n");
     fprintf(stderr, "  -k <n>      Trigger deterministic SIGUSR1 on worker 0 after n chunks (default: 0)\n");
@@ -72,6 +77,7 @@ int main(int argc, char *argv[])
     const char *output_path = NULL;
     const char *csv_path = NULL;
     bool use_mmap = false;
+    bool use_sequential = false;
     bool mock_short_write = false;
     unsigned long egress_delay_us = 0;
     size_t kill_after_chunks = 0;
@@ -80,7 +86,7 @@ int main(int argc, char *argv[])
     size_t chunk_size = 65536;
 
     int opt;
-    while ((opt = getopt(argc, argv, "i:o:w:q:b:m:Md:Ek:h")) != -1)
+    while ((opt = getopt(argc, argv, "i:o:w:q:b:m:MSd:Ek:h")) != -1)
     {
         switch (opt)
         {
@@ -117,6 +123,9 @@ int main(int argc, char *argv[])
         case 'M':
             use_mmap = true;
             break;
+        case 'S':
+            use_sequential = true;
+            break;
         case 'd':
             egress_delay_us = strtoul(optarg, NULL, 10);
             break;
@@ -138,12 +147,24 @@ int main(int argc, char *argv[])
         fprintf(stderr, "Error: workers, queue_cap, and chunk_size must all be positive.\n");
         return 1;
     }
+    if (use_sequential && use_mmap)
+    {
+        fprintf(stderr, "Error: -S and -M cannot be used together.\n");
+        return 1;
+    }
 
+    if (use_sequential && (mock_short_write || kill_after_chunks != 0))
+    {
+        fprintf(stderr, "Error: requested option is not supported "
+                        "by sequential mode yet.\n");
+        return 1;
+    }
     worker_install_sigusr1_handler();
 
     if (use_mmap)
     {
-        return run_mmap_pipeline(input_path, output_path, num_workers, queue_cap, chunk_size, csv_path, egress_delay_us);
+        return run_mmap_pipeline(input_path, output_path, num_workers, queue_cap, chunk_size, csv_path,
+                                 egress_delay_us);
     }
 
     int fd_in = STDIN_FILENO;
@@ -171,7 +192,55 @@ int main(int argc, char *argv[])
             return 1;
         }
     }
+    if (use_sequential)
+    {
+        int result = run_sequential_pipeline(fd_in, fd_out, chunk_size, egress_delay_us);
 
+        if (result != 0)
+        {
+            perror("Sequential pipeline failed");
+        }
+
+        if (fd_in != STDIN_FILENO)
+        {
+            close(fd_in);
+        }
+
+        if (fd_out != STDOUT_FILENO)
+        {
+            if (close(fd_out) != 0)
+            {
+                perror("Failed to close output file");
+                result = -1;
+            }
+        }
+
+        if (result == 0)
+        {
+            process_telemetry_t process_stats;
+
+            if (telemetry_collect_process(&process_stats) != 0)
+            {
+                fprintf(stderr, "Failed to collect sequential telemetry\n");
+                return 1;
+            }
+
+            fprintf(stderr, "Peak RSS: %ld KiB\n", process_stats.max_rss_kb);
+
+            if (csv_path != NULL)
+            {
+                queue_telemetry_t q1_stats = {0};
+                queue_telemetry_t q2_stats = {0};
+
+                if (telemetry_export_csv(csv_path, 0, chunk_size, &q1_stats, &q2_stats, &process_stats) != 0)
+                {
+                    fprintf(stderr, "Failed to export sequential telemetry CSV\n");
+                    return 1;
+                }
+            }
+        }
+        return (result == 0) ? 0 : 1;
+    }
     bounded_queue_t q1;
     bounded_queue_t q2;
     if (bounded_queue_init(&q1, queue_cap) != 0 || bounded_queue_init(&q2, queue_cap) != 0)
@@ -192,12 +261,7 @@ int main(int argc, char *argv[])
     worker_ctx_t *worker_contexts = (worker_ctx_t *)malloc(sizeof(worker_ctx_t) * num_workers);
     assert(worker_tids != NULL && worker_contexts != NULL);
 
-    reader_ctx_t r_ctx = {
-        .fd_in = fd_in,
-        .chunk_size = chunk_size,
-        .out_queue = &q1,
-        .num_workers = num_workers
-    };
+    reader_ctx_t r_ctx = {.fd_in = fd_in, .chunk_size = chunk_size, .out_queue = &q1, .num_workers = num_workers};
     pthread_t reader_tid;
     pthread_create(&reader_tid, NULL, reader_thread, &r_ctx);
 
@@ -212,13 +276,11 @@ int main(int argc, char *argv[])
         pthread_create(&worker_tids[i], NULL, worker_thread, &worker_contexts[i]);
     }
 
-    writer_ctx_t w_ctx = {
-        .fd_out = fd_out,
-        .in_queue = &q2,
-        .num_workers = num_workers,
-        .egress_delay_us = egress_delay_us,
-        .mock_short_write = mock_short_write
-    };
+    writer_ctx_t w_ctx = {.fd_out = fd_out,
+                          .in_queue = &q2,
+                          .num_workers = num_workers,
+                          .egress_delay_us = egress_delay_us,
+                          .mock_short_write = mock_short_write};
     pthread_t writer_tid;
     pthread_create(&writer_tid, NULL, writer_thread, &w_ctx);
 
@@ -232,12 +294,11 @@ int main(int argc, char *argv[])
     pthread_join(writer_tid, NULL);
     queue_telemetry_t q1_stats;
     queue_telemetry_t q2_stats;
-    if(!bounded_queue_get_telemetry(&q1, &q1_stats) || !bounded_queue_get_telemetry(&q2, &q2_stats))
+    if (!bounded_queue_get_telemetry(&q1, &q1_stats) || !bounded_queue_get_telemetry(&q2, &q2_stats))
     {
         fprintf(stderr, "Failed to collect queue telemetry\n");
         return 1;
     }
-
 
     process_telemetry_t process_stats;
 
@@ -247,23 +308,18 @@ int main(int argc, char *argv[])
     }
     else
     {
-        fprintf(stderr, "Peak RSS: %ld KiB\n",
-            process_stats.max_rss_kb);
+        fprintf(stderr, "Peak RSS: %ld KiB\n", process_stats.max_rss_kb);
 
-        fprintf(stderr, "Read characters: %llu bytes\n",
-            (unsigned long long)process_stats.rchar);
+        fprintf(stderr, "Read characters: %llu bytes\n", (unsigned long long)process_stats.rchar);
 
-        fprintf(stderr, "Write characters: %llu bytes\n",
-            (unsigned long long)process_stats.wchar);
+        fprintf(stderr, "Write characters: %llu bytes\n", (unsigned long long)process_stats.wchar);
 
-        fprintf(stderr, "Storage read: %llu bytes\n",
-            (unsigned long long)process_stats.read_bytes);
+        fprintf(stderr, "Storage read: %llu bytes\n", (unsigned long long)process_stats.read_bytes);
 
-        fprintf(stderr, "Storage write: %llu bytes\n",
-            (unsigned long long)process_stats.write_bytes);
-        if(csv_path != NULL)
+        fprintf(stderr, "Storage write: %llu bytes\n", (unsigned long long)process_stats.write_bytes);
+        if (csv_path != NULL)
         {
-            if(telemetry_export_csv(csv_path, num_workers, chunk_size, &q1_stats, &q2_stats, &process_stats) != 0)
+            if (telemetry_export_csv(csv_path, num_workers, chunk_size, &q1_stats, &q2_stats, &process_stats) != 0)
             {
                 fprintf(stderr, "Failed to export telemetry CSV\n");
             }
