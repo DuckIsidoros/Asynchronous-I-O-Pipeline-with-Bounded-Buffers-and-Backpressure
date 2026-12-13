@@ -1,0 +1,41 @@
+# Build directories & CMake
+build/
+cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+
+# Compiled C artifacts & binaries
+*.o
+*.d
+*.out
+*.exe
+/pipeline
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Generated test data, telemetry & temp files
+*.bin
+*.dat
+*.sha256
+*.csv
+*.log
+*.tmp
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.swp
+*~
+
+# OS & Office lock files
+.DS_Store
+Thumbs.db
+~$*
+AGENTS.md
+ARCHITECTURE.md
