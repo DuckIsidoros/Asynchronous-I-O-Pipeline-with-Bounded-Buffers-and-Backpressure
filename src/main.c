@@ -14,6 +14,8 @@
 #include <string.h>
 #include <getopt.h>
 #include <assert.h>
+#include <ctype.h>
+#include <errno.h>
 #include <sys/resource.h>
 
 static void print_usage(const char *prog_name)
@@ -26,6 +28,25 @@ static void print_usage(const char *prog_name)
     fprintf(stderr, "  -b <size>   Chunk buffer size in bytes (default: 65536)\n");
     fprintf(stderr, "  -m <path>   Export telemetry metrics to CSV file\n");
     fprintf(stderr, "  -M          Use memory-mapped (mmap) secondary I/O paradigm\n");
+}
+
+static bool parse_positive_size(const char *arg, size_t *out)
+{
+    if (arg == NULL || !isdigit((unsigned char)arg[0]))
+    {
+        return false;
+    }
+
+    errno = 0;
+    char *end = NULL;
+    unsigned long val = strtoul(arg, &end, 10);
+    if (errno == ERANGE || end == arg || *end != '\0' || val == 0 || (unsigned long)(size_t)val != val)
+    {
+        return false;
+    }
+
+    *out = (size_t)val;
+    return true;
 }
 
 static void drain_and_destroy_queue(bounded_queue_t *q)
@@ -64,13 +85,25 @@ int main(int argc, char *argv[])
             output_path = optarg;
             break;
         case 'w':
-            num_workers = (size_t)strtoul(optarg, NULL, 10);
+            if (!parse_positive_size(optarg, &num_workers))
+            {
+                fprintf(stderr, "Error: invalid value for -w: '%s'\n", optarg);
+                return 1;
+            }
             break;
         case 'q':
-            queue_cap = (size_t)strtoul(optarg, NULL, 10);
+            if (!parse_positive_size(optarg, &queue_cap))
+            {
+                fprintf(stderr, "Error: invalid value for -q: '%s'\n", optarg);
+                return 1;
+            }
             break;
         case 'b':
-            chunk_size = (size_t)strtoul(optarg, NULL, 10);
+            if (!parse_positive_size(optarg, &chunk_size))
+            {
+                fprintf(stderr, "Error: invalid value for -b: '%s'\n", optarg);
+                return 1;
+            }
             break;
         case 'm':
             csv_path = optarg;
