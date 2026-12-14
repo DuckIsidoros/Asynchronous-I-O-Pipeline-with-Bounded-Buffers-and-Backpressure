@@ -3,7 +3,7 @@
 
 #include "common.h"
 #include "bounded_queue.h"
-
+#include <stdio.h>
 // Define Writer thread context structure.
 typedef struct writer_ctx
 {
@@ -12,6 +12,8 @@ typedef struct writer_ctx
     size_t num_workers;
     unsigned long egress_delay_us;
     bool mock_short_write;
+    FILE *latency_file;
+    bool latency_failed;
 } writer_ctx_t;
 
 // Writer thread entry point consuming from queue and writing to fd_out.

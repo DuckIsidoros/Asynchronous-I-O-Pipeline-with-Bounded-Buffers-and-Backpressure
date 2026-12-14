@@ -3,10 +3,10 @@
 
 #include <errno.h>
 #include <stdlib.h>
+#include "telemetry.h"
 #include <time.h>
 #include <unistd.h>
-
-int run_sequential_pipeline(int fd_in, int fd_out, size_t chunk_size, unsigned long egress_delay_us)
+int run_sequential_pipeline(int fd_in, int fd_out, size_t chunk_size, unsigned long egress_delay_us, FILE *latency_file)
 {
     if (chunk_size == 0)
     {
@@ -20,9 +20,10 @@ int run_sequential_pipeline(int fd_in, int fd_out, size_t chunk_size, unsigned l
         return -1;
 
     int result = 0;
-
+    uint64_t seq_id = 0;
     while (1)
     {
+        uint64_t start_ns = telemetry_now_ns();
         size_t total_read = 0;
 
         /* Read one chunk or until EOF */
@@ -87,6 +88,17 @@ int run_sequential_pipeline(int fd_in, int fd_out, size_t chunk_size, unsigned l
 
             total_written += (size_t)n;
         }
+        if (latency_file != NULL)
+        {
+            if (telemetry_record_latency(latency_file, seq_id, start_ns) != 0)
+            {
+                errno = EIO;
+                result = -1;
+                goto cleanup;
+            }
+        }
+
+        seq_id++;
     }
 
 cleanup:

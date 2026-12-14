@@ -2,6 +2,7 @@
 #define MMAP_PIPELINE_H
 
 #include <stddef.h>
+#include <stdio.h>
 
 // Execute the memory-mapped (mmap) secondary I/O pipeline and export telemetry CSV if requested.
 int run_mmap_pipeline(
@@ -11,6 +12,7 @@ int run_mmap_pipeline(
     size_t queue_cap,
     size_t chunk_size,
     const char *csv_path,
-    unsigned long egress_delay_us);
+    unsigned long egress_delay_us,
+    FILE *latency_file);
 
 #endif

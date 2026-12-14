@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <assert.h>
+#include <telemetry.h>
 
 // Reader thread entry point executing the raw ingestion and packaging loop.
 void *reader_thread(void *arg)
@@ -20,7 +21,7 @@ void *reader_thread(void *arg)
         // Allocate next data chunk for ingestion.
         chunk_t *chunk = chunk_create(ctx->chunk_size, seq_id);
         assert(chunk != NULL);
-
+        chunk->start_ns = telemetry_now_ns();
         // Track accumulated bytes read for this chunk.
         size_t bytes_read = 0;
         bool eof_encountered = false;

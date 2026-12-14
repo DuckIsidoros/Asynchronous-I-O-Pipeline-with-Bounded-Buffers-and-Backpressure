@@ -1,23 +1,23 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "mmap_pipeline.h"
-#include "common.h"
 #include "bounded_queue.h"
+#include "common.h"
 #include "telemetry.h"
 #include "worker.h"
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <stdint.h>
-#include <stdbool.h>
 #include <string.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <sys/stat.h>
 #include <sys/mman.h>
-#include <pthread.h>
+#include <sys/stat.h>
 #include <time.h>
-#include <errno.h>
-#include <assert.h>
+#include <unistd.h>
 
 // Context for the mmap reader thread slicing mapped input into queue chunks.
 typedef struct
@@ -27,6 +27,8 @@ typedef struct
     size_t chunk_size;
     bounded_queue_t *out_queue;
     size_t num_workers;
+    unsigned long egress_delay_us;
+
 } mmap_reader_ctx_t;
 
 // Context for the mmap writer thread committing processed chunks to mapped output.
@@ -38,6 +40,8 @@ typedef struct
     bounded_queue_t *in_queue;
     size_t num_workers;
     unsigned long egress_delay_us;
+    FILE *latency_file;
+    bool latency_failed;
 } mmap_writer_ctx_t;
 
 // Sleep for specified microseconds to simulate slow egress in mmap mode.
@@ -75,6 +79,8 @@ static void *mmap_reader_thread(void *arg)
 
         chunk_t *chunk = chunk_create(len, seq_id++);
         assert(chunk != NULL);
+
+        chunk->start_ns = telemetry_now_ns();
 
         memcpy(chunk->data, ctx->mapped_in + offset, len);
         chunk->size = len;
@@ -136,7 +142,13 @@ static void *mmap_writer_thread(void *arg)
         size_t write_offset = (size_t)chunk->seq_id * ctx->chunk_size;
         assert(write_offset + chunk->size <= ctx->total_size);
         memcpy(ctx->mapped_out + write_offset, chunk->data, chunk->size);
-
+        if (ctx->latency_file != NULL)
+        {
+            if (telemetry_record_latency(ctx->latency_file, chunk->seq_id, chunk->start_ns) != 0)
+            {
+                ctx->latency_failed = true;
+            }
+        }
         chunk_destroy(&chunk);
         assert_single_ownership((const chunk_t *const *)&chunk);
     }
@@ -160,14 +172,8 @@ static void mmap_drain_and_destroy_queue(bounded_queue_t *q)
 }
 
 // Run the full mmap-backed pipeline and wire queue/process telemetry to CSV.
-int run_mmap_pipeline(
-    const char *input_path,
-    const char *output_path,
-    size_t num_workers,
-    size_t queue_cap,
-    size_t chunk_size,
-    const char *csv_path,
-    unsigned long egress_delay_us)
+int run_mmap_pipeline(const char *input_path, const char *output_path, size_t num_workers, size_t queue_cap,
+                      size_t chunk_size, const char *csv_path, unsigned long egress_delay_us, FILE *latency_file)
 {
     if (!input_path || strcmp(input_path, "-") == 0 || !output_path || strcmp(output_path, "-") == 0)
     {
@@ -240,8 +246,10 @@ int run_mmap_pipeline(
     if (bounded_queue_init(&q1, queue_cap) != 0 || bounded_queue_init(&q2, queue_cap) != 0)
     {
         fprintf(stderr, "Failed to initialize bounded queues\n");
-        if (mapped_out) munmap(mapped_out, total_size);
-        if (mapped_in) munmap(mapped_in, total_size);
+        if (mapped_out)
+            munmap(mapped_out, total_size);
+        if (mapped_in)
+            munmap(mapped_in, total_size);
         close(fd_in);
         close(fd_out);
         return 1;
@@ -251,13 +259,11 @@ int run_mmap_pipeline(
     worker_ctx_t *worker_contexts = (worker_ctx_t *)malloc(sizeof(worker_ctx_t) * num_workers);
     assert(worker_tids != NULL && worker_contexts != NULL);
 
-    mmap_reader_ctx_t r_ctx = {
-        .mapped_in = mapped_in,
-        .total_size = total_size,
-        .chunk_size = chunk_size,
-        .out_queue = &q1,
-        .num_workers = num_workers
-    };
+    mmap_reader_ctx_t r_ctx = {.mapped_in = mapped_in,
+                               .total_size = total_size,
+                               .chunk_size = chunk_size,
+                               .out_queue = &q1,
+                               .num_workers = num_workers};
     pthread_t reader_tid;
     pthread_create(&reader_tid, NULL, mmap_reader_thread, &r_ctx);
 
@@ -272,14 +278,14 @@ int run_mmap_pipeline(
         pthread_create(&worker_tids[i], NULL, worker_thread, &worker_contexts[i]);
     }
 
-    mmap_writer_ctx_t w_ctx = {
-        .mapped_out = mapped_out,
-        .total_size = total_size,
-        .chunk_size = chunk_size,
-        .in_queue = &q2,
-        .num_workers = num_workers,
-        .egress_delay_us = egress_delay_us
-    };
+    mmap_writer_ctx_t w_ctx = {.mapped_out = mapped_out,
+                               .total_size = total_size,
+                               .chunk_size = chunk_size,
+                               .in_queue = &q2,
+                               .num_workers = num_workers,
+                               .egress_delay_us = egress_delay_us,
+                               .latency_file = latency_file,
+                               .latency_failed = false};
     pthread_t writer_tid;
     pthread_create(&writer_tid, NULL, mmap_writer_thread, &w_ctx);
 
@@ -306,7 +312,7 @@ int run_mmap_pipeline(
     // Collect queue and process telemetry and export to CSV if requested.
     queue_telemetry_t q1_stats;
     queue_telemetry_t q2_stats;
-    int rc = 0;
+    int rc = w_ctx.latency_failed ? 1 : 0;
     if (!bounded_queue_get_telemetry(&q1, &q1_stats) || !bounded_queue_get_telemetry(&q2, &q2_stats))
     {
         fprintf(stderr, "Failed to collect queue telemetry\n");

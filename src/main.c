@@ -36,6 +36,7 @@ static void print_usage(const char *prog_name)
     fprintf(stderr, "  -d <us>     Synthetic egress delay per chunk in microseconds (default: 0)\n");
     fprintf(stderr, "  -E          Enable mock EINTR and short-write fault injection in Writer\n");
     fprintf(stderr, "  -k <n>      Trigger deterministic SIGUSR1 on worker 0 after n chunks (default: 0)\n");
+    fprintf(stderr, "  -l <path>   Export per-block latency to CSV file\n");
 }
 
 static bool parse_positive_size(const char *arg, size_t *out)
@@ -76,6 +77,7 @@ int main(int argc, char *argv[])
     const char *input_path = NULL;
     const char *output_path = NULL;
     const char *csv_path = NULL;
+    const char *latency_path = NULL;
     bool use_mmap = false;
     bool use_sequential = false;
     bool mock_short_write = false;
@@ -86,7 +88,7 @@ int main(int argc, char *argv[])
     size_t chunk_size = 65536;
 
     int opt;
-    while ((opt = getopt(argc, argv, "i:o:w:q:b:m:MSd:Ek:h")) != -1)
+    while ((opt = getopt(argc, argv, "i:o:w:q:b:m:l:MSd:Ek:h")) != -1)
     {
         switch (opt)
         {
@@ -119,6 +121,9 @@ int main(int argc, char *argv[])
             break;
         case 'm':
             csv_path = optarg;
+            break;
+        case 'l':
+            latency_path = optarg;
             break;
         case 'M':
             use_mmap = true;
@@ -163,8 +168,32 @@ int main(int argc, char *argv[])
 
     if (use_mmap)
     {
-        return run_mmap_pipeline(input_path, output_path, num_workers, queue_cap, chunk_size, csv_path,
-                                 egress_delay_us);
+        FILE *latency_file = NULL;
+
+        if (latency_path != NULL)
+        {
+            latency_file = telemetry_open_latency_csv(latency_path);
+
+            if (latency_file == NULL)
+            {
+                perror("Failed to open latency CSV");
+                return 1;
+            }
+        }
+
+        int result = run_mmap_pipeline(input_path, output_path, num_workers, queue_cap, chunk_size, csv_path,
+                                       egress_delay_us, latency_file);
+
+        if (latency_file != NULL)
+        {
+            if (fclose(latency_file) != 0)
+            {
+                fprintf(stderr, "Failed to close latency CSV\n");
+                result = 1;
+            }
+        }
+
+        return result;
     }
 
     int fd_in = STDIN_FILENO;
@@ -194,11 +223,39 @@ int main(int argc, char *argv[])
     }
     if (use_sequential)
     {
-        int result = run_sequential_pipeline(fd_in, fd_out, chunk_size, egress_delay_us);
+        FILE *latency_file = NULL;
+
+        if (latency_path != NULL)
+        {
+            latency_file = telemetry_open_latency_csv(latency_path);
+
+            if (latency_file == NULL)
+            {
+                fprintf(stderr, "Failed to open latency CSV\n");
+
+                if (fd_in != STDIN_FILENO)
+                    close(fd_in);
+
+                if (fd_out != STDOUT_FILENO)
+                    close(fd_out);
+
+                return 1;
+            }
+        }
+
+        int result = run_sequential_pipeline(fd_in, fd_out, chunk_size, egress_delay_us, latency_file);
 
         if (result != 0)
         {
             perror("Sequential pipeline failed");
+        }
+        if (latency_file != NULL)
+        {
+            if (fclose(latency_file) != 0)
+            {
+                fprintf(stderr, "Failed to close latency CSV\n");
+                result = -1;
+            }
         }
 
         if (fd_in != STDIN_FILENO)
@@ -241,6 +298,28 @@ int main(int argc, char *argv[])
         }
         return (result == 0) ? 0 : 1;
     }
+    FILE *latency_file = NULL;
+
+    if (latency_path != NULL)
+    {
+        latency_file = telemetry_open_latency_csv(latency_path);
+
+        if (latency_file == NULL)
+        {
+            perror("Failed to open latency CSV");
+
+            if (fd_in != STDIN_FILENO)
+                close(fd_in);
+
+            if (fd_out != STDOUT_FILENO)
+                close(fd_out);
+
+            if (latency_file != NULL)
+                fclose(latency_file);
+
+            return 1;
+        }
+    }
     bounded_queue_t q1;
     bounded_queue_t q2;
     if (bounded_queue_init(&q1, queue_cap) != 0 || bounded_queue_init(&q2, queue_cap) != 0)
@@ -280,7 +359,9 @@ int main(int argc, char *argv[])
                           .in_queue = &q2,
                           .num_workers = num_workers,
                           .egress_delay_us = egress_delay_us,
-                          .mock_short_write = mock_short_write};
+                          .mock_short_write = mock_short_write,
+                          .latency_file = latency_file,
+                          .latency_failed = false};
     pthread_t writer_tid;
     pthread_create(&writer_tid, NULL, writer_thread, &w_ctx);
 
@@ -292,6 +373,18 @@ int main(int argc, char *argv[])
     }
 
     pthread_join(writer_tid, NULL);
+    bool latency_error = w_ctx.latency_failed;
+
+    if (latency_file != NULL)
+    {
+        if (fclose(latency_file) != 0)
+            latency_error = true;
+    }
+
+    if (latency_error)
+    {
+        fprintf(stderr, "Failed to export latency CSV\n");
+    }
     queue_telemetry_t q1_stats;
     queue_telemetry_t q2_stats;
     if (!bounded_queue_get_telemetry(&q1, &q1_stats) || !bounded_queue_get_telemetry(&q2, &q2_stats))
@@ -341,5 +434,5 @@ int main(int argc, char *argv[])
     free(worker_tids);
     free(worker_contexts);
 
-    return 0;
+    return latency_error ? 1 : 0;
 }

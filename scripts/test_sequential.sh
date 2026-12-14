@@ -78,7 +78,7 @@ python3 scripts/verify_checksum.py \
 test -s "$TEST_DIR/metrics.csv"
 
 awk -F, '
-    NF != 14 { exit 1 }
+    NF != 18 { exit 1 }
     NR == 2 && ($1 != 0 || $2 != 0 || $10 <= 0) { exit 1 }
     END { if (NR != 2) exit 1 }
 ' "$TEST_DIR/metrics.csv"

@@ -1,13 +1,13 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "writer.h"
-#include <unistd.h>
+#include <assert.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <telemetry.h>
 #include <time.h>
-#include <assert.h>
-
+#include <unistd.h>
 // Internal node for buffering out-of-order chunks awaiting sequential egress commit.
 typedef struct pending_entry
 {
@@ -51,7 +51,7 @@ static ssize_t mock_write_wrapper(int fd, const void *buf, size_t count, bool mo
 }
 
 // Write complete chunk payload to file descriptor handling short writes, EINTR, and egress delay (FR-4).
-static void write_chunk_payload(const writer_ctx_t *ctx, chunk_t *chunk)
+static void write_chunk_payload(writer_ctx_t *ctx, chunk_t *chunk)
 {
     // Validate chunk state before initiating I/O.
     assert_chunk_valid(chunk);
@@ -66,7 +66,8 @@ static void write_chunk_payload(const writer_ctx_t *ctx, chunk_t *chunk)
     while (bytes_written < chunk->size)
     {
         // Issue write system call (or mock fault wrapper) for remaining payload slice.
-        ssize_t n = mock_write_wrapper(ctx->fd_out, chunk->data + bytes_written, chunk->size - bytes_written, ctx->mock_short_write);
+        ssize_t n = mock_write_wrapper(ctx->fd_out, chunk->data + bytes_written, chunk->size - bytes_written,
+                                       ctx->mock_short_write);
         if (n > 0)
         {
             // Advance written byte offset.
@@ -86,6 +87,13 @@ static void write_chunk_payload(const writer_ctx_t *ctx, chunk_t *chunk)
         {
             // Break on zero-byte return from non-advancing descriptor.
             break;
+        }
+    }
+    if (ctx->latency_file != NULL && bytes_written == chunk->size)
+    {
+        if (telemetry_record_latency(ctx->latency_file, chunk->seq_id, chunk->start_ns) != 0)
+        {
+            ctx->latency_failed = true;
         }
     }
 }
@@ -120,7 +128,7 @@ static void insert_pending_chunk(pending_entry_t **head, chunk_t *chunk)
 }
 
 // Drain contiguous matching sequence chunks from pending list to output descriptor.
-static void drain_contiguous_pending(const writer_ctx_t *ctx, pending_entry_t **head, uint64_t *expected_seq_id)
+static void drain_contiguous_pending(writer_ctx_t *ctx, pending_entry_t **head, uint64_t *expected_seq_id)
 {
     // Flush all contiguous chunks matching expected sequential order.
     while (*head != NULL && (*head)->chunk->seq_id == *expected_seq_id)
