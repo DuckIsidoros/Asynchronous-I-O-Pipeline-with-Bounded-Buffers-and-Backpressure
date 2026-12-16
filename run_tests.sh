@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
+cd "$(dirname "$0")"
+ulimit -c 0
+ulimit -v 3145728
 
 BIN="./build/pipeline"
-TEST_DIR="/tmp/pipeline_tests_$$"
-mkdir -p "$TEST_DIR"
+TEST_DIR=$(mktemp -d)
+
 
 cleanup() {
-    rm -rf "$TEST_DIR"
+    rm -rf -- "$TEST_DIR"
 }
 trap cleanup EXIT
 
@@ -22,7 +25,7 @@ run_check() {
     local output_file="$TEST_DIR/out.bin"
     rm -f "$output_file"
 
-    $BIN -i "$input_file" -o "$output_file" -w "$workers" -q "$q_cap" -b "$chunk_size"
+    timeout -k 2s 30s "$BIN" -i "$input_file" -o "$output_file" -w "$workers" -q "$q_cap" -b "$chunk_size"
 
     local in_hash
     local out_hash
@@ -69,7 +72,7 @@ run_check "Test 6: 10MB Stress Test (W=8)" "$TEST_DIR/large_10M.bin" 8 8 32768
 
 # Test 7: Stdin to Stdout pipeline redirection
 pipe_out="$TEST_DIR/pipe_out.bin"
-$BIN -w 4 -q 8 -b 16384 < "$TEST_DIR/multi_chunk.bin" > "$pipe_out"
+timeout -k 2s 30s "$BIN" -w 4 -q 8 -b 16384 < "$TEST_DIR/multi_chunk.bin" > "$pipe_out"
 in_hash=$(sha256sum "$TEST_DIR/multi_chunk.bin" | awk '{print $1}')
 out_hash=$(sha256sum "$pipe_out" | awk '{print $1}')
 if [ "$in_hash" = "$out_hash" ]; then
@@ -93,7 +96,7 @@ run_mmap_check() {
     local output_file="$TEST_DIR/mmap_out.bin"
     rm -f "$output_file"
 
-    $BIN -M -i "$input_file" -o "$output_file" -w "$workers" -q "$q_cap" -b "$chunk_size" -m "$mmap_csv"
+    timeout -k 2s 30s "$BIN" -M -i "$input_file" -o "$output_file" -w "$workers" -q "$q_cap" -b "$chunk_size" -m "$mmap_csv"
 
     local in_hash
     local out_hash
@@ -128,7 +131,10 @@ run_adv_check() {
     rm -f "$output_file"
 
     # shellcheck disable=SC2086
-    $BIN -i "$input_file" -o "$output_file" -w 4 -q 4 -b 4096 $extra_flags
+    timeout -k 2s 30s "$BIN" \
+        -i "$input_file" \
+        -o "$output_file" \
+        -w 4 -q 4 -b 4096 $extra_flags
 
     local in_hash
     local out_hash
@@ -149,11 +155,7 @@ run_adv_check "Test 9c: Deterministic SIGUSR1 Worker Termination" "-k 5"
 run_adv_check "Test 9d: Combined Adversarial Faults" "-d 200 -E -k 5"
 
 echo "=== All Pipeline Tests Passed Successfully! ==="
-
-#!/usr/bin/env bash
-set -euo pipefail
-
-cd "$(dirname "$0")"
+cleanup
 
 echo "=== OS Project #11: Utility Tests ==="
 
@@ -189,7 +191,7 @@ cp "$INPUT" "$OUTPUT"
 python3 scripts/verify_checksum.py "$INPUT" "$OUTPUT"
 
 echo "[6/7] Testing corrupted output..."
-printf 'X' | dd of="$OUTPUT" bs=1 seek=0 conv=notrunc status=none
+printf 'X' >> "$OUTPUT"
 
 if python3 scripts/verify_checksum.py "$INPUT" "$OUTPUT"; then
     echo "ERROR: Corrupted file was not detected!"
@@ -214,3 +216,4 @@ echo "=== Running Sequential Baseline Tests ==="
 bash scripts/test_sequential.sh
 bash scripts/test_latency.sh
 bash scripts/test_queue_trace.sh
+bash scripts/test_invalid_input.sh
