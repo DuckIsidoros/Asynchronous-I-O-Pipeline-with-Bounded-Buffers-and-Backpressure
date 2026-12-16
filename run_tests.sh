@@ -213,3 +213,4 @@ echo "=== All utility tests passed! ==="
 echo "=== Running Sequential Baseline Tests ==="
 bash scripts/test_sequential.sh
 bash scripts/test_latency.sh
+bash scripts/test_queue_trace.sh

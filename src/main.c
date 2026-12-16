@@ -1,6 +1,7 @@
 #include "bounded_queue.h"
 #include "common.h"
 #include "mmap_pipeline.h"
+#include "queue_trace.h"
 #include "reader.h"
 #include "sequential.h"
 #include "telemetry.h"
@@ -37,6 +38,7 @@ static void print_usage(const char *prog_name)
     fprintf(stderr, "  -E          Enable mock EINTR and short-write fault injection in Writer\n");
     fprintf(stderr, "  -k <n>      Trigger deterministic SIGUSR1 on worker 0 after n chunks (default: 0)\n");
     fprintf(stderr, "  -l <path>   Export per-block latency to CSV file\n");
+    fprintf(stderr, "  -t <path>   Export queue occupancy trace to CSV\n");
 }
 
 static bool parse_positive_size(const char *arg, size_t *out)
@@ -78,6 +80,7 @@ int main(int argc, char *argv[])
     const char *output_path = NULL;
     const char *csv_path = NULL;
     const char *latency_path = NULL;
+    const char *trace_path = NULL;
     bool use_mmap = false;
     bool use_sequential = false;
     bool mock_short_write = false;
@@ -88,7 +91,7 @@ int main(int argc, char *argv[])
     size_t chunk_size = 65536;
 
     int opt;
-    while ((opt = getopt(argc, argv, "i:o:w:q:b:m:l:MSd:Ek:h")) != -1)
+    while ((opt = getopt(argc, argv, "i:o:w:q:b:m:l:t:MSd:Ek:h")) != -1)
     {
         switch (opt)
         {
@@ -124,6 +127,9 @@ int main(int argc, char *argv[])
             break;
         case 'l':
             latency_path = optarg;
+            break;
+        case 't':
+            trace_path = optarg;
             break;
         case 'M':
             use_mmap = true;
@@ -164,6 +170,11 @@ int main(int argc, char *argv[])
                         "by sequential mode yet.\n");
         return 1;
     }
+    if (trace_path != NULL && use_sequential)
+    {
+        fprintf(stderr, "Error: sequential moe does not use bounded queues.\n");
+        return 1;
+    }
     worker_install_sigusr1_handler();
 
     if (use_mmap)
@@ -182,7 +193,7 @@ int main(int argc, char *argv[])
         }
 
         int result = run_mmap_pipeline(input_path, output_path, num_workers, queue_cap, chunk_size, csv_path,
-                                       egress_delay_us, latency_file);
+                                       egress_delay_us, latency_file, trace_path);
 
         if (latency_file != NULL)
         {
@@ -335,6 +346,22 @@ int main(int argc, char *argv[])
         }
         return 1;
     }
+    queue_trace_t trace;
+    bool trace_active = false;
+    bool trace_error = false;
+
+    if (trace_path != NULL)
+    {
+        if (queue_trace_start(&trace, &q1, &q2, trace_path) == 0)
+        {
+            trace_active = true;
+        }
+        else
+        {
+            fprintf(stderr, "Failed to start queue tracing\n");
+            trace_error = true;
+        }
+    }
 
     pthread_t *worker_tids = (pthread_t *)malloc(sizeof(pthread_t) * num_workers);
     worker_ctx_t *worker_contexts = (worker_ctx_t *)malloc(sizeof(worker_ctx_t) * num_workers);
@@ -373,6 +400,14 @@ int main(int argc, char *argv[])
     }
 
     pthread_join(writer_tid, NULL);
+    if (trace_active)
+    {
+        if (queue_trace_stop(&trace) != 0)
+        {
+            fprintf(stderr, "Failed to export queue trace\n");
+            trace_error = true;
+        }
+    }
     bool latency_error = w_ctx.latency_failed;
 
     if (latency_file != NULL)
@@ -434,5 +469,5 @@ int main(int argc, char *argv[])
     free(worker_tids);
     free(worker_contexts);
 
-    return latency_error ? 1 : 0;
+    return (latency_error || trace_error) ? 1 : 0;
 }

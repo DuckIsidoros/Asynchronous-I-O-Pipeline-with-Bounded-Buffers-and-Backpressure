@@ -3,6 +3,7 @@
 #include "mmap_pipeline.h"
 #include "bounded_queue.h"
 #include "common.h"
+#include "queue_trace.h"
 #include "telemetry.h"
 #include "worker.h"
 #include <assert.h>
@@ -173,7 +174,8 @@ static void mmap_drain_and_destroy_queue(bounded_queue_t *q)
 
 // Run the full mmap-backed pipeline and wire queue/process telemetry to CSV.
 int run_mmap_pipeline(const char *input_path, const char *output_path, size_t num_workers, size_t queue_cap,
-                      size_t chunk_size, const char *csv_path, unsigned long egress_delay_us, FILE *latency_file)
+                      size_t chunk_size, const char *csv_path, unsigned long egress_delay_us, FILE *latency_file,
+                      const char *trace_path)
 {
     if (!input_path || strcmp(input_path, "-") == 0 || !output_path || strcmp(output_path, "-") == 0)
     {
@@ -255,6 +257,22 @@ int run_mmap_pipeline(const char *input_path, const char *output_path, size_t nu
         return 1;
     }
 
+    queue_trace_t trace;
+    bool trace_active = false;
+    bool trace_error = false;
+
+    if (trace_path != NULL)
+    {
+        if (queue_trace_start(&trace, &q1, &q2, trace_path) == 0)
+        {
+            trace_active = true;
+        }
+        else
+        {
+            fprintf(stderr, "Failed to start queue tracing\n");
+            trace_error = true;
+        }
+    }
     pthread_t *worker_tids = (pthread_t *)malloc(sizeof(pthread_t) * num_workers);
     worker_ctx_t *worker_contexts = (worker_ctx_t *)malloc(sizeof(worker_ctx_t) * num_workers);
     assert(worker_tids != NULL && worker_contexts != NULL);
@@ -295,7 +313,14 @@ int run_mmap_pipeline(const char *input_path, const char *output_path, size_t nu
         pthread_join(worker_tids[i], NULL);
     }
     pthread_join(writer_tid, NULL);
-
+    if (trace_active)
+    {
+        if (queue_trace_stop(&trace) != 0)
+        {
+            fprintf(stderr, "Failed to export queue trace\n");
+            trace_error = true;
+        }
+    }
     // Flush dirty pages and release virtual memory mappings before telemetry collection.
     if (mapped_out)
     {
@@ -312,7 +337,7 @@ int run_mmap_pipeline(const char *input_path, const char *output_path, size_t nu
     // Collect queue and process telemetry and export to CSV if requested.
     queue_telemetry_t q1_stats;
     queue_telemetry_t q2_stats;
-    int rc = w_ctx.latency_failed ? 1 : 0;
+    int rc = (w_ctx.latency_failed || trace_error) ? 1 : 0;
     if (!bounded_queue_get_telemetry(&q1, &q1_stats) || !bounded_queue_get_telemetry(&q2, &q2_stats))
     {
         fprintf(stderr, "Failed to collect queue telemetry\n");
