@@ -245,9 +245,21 @@ int run_mmap_pipeline(const char *input_path, const char *output_path, size_t nu
 
     bounded_queue_t q1;
     bounded_queue_t q2;
-    if (bounded_queue_init(&q1, queue_cap) != 0 || bounded_queue_init(&q2, queue_cap) != 0)
+    if (bounded_queue_init(&q1, queue_cap) != 0)
     {
         fprintf(stderr, "Failed to initialize bounded queues\n");
+        if (mapped_out)
+            munmap(mapped_out, total_size);
+        if (mapped_in)
+            munmap(mapped_in, total_size);
+        close(fd_in);
+        close(fd_out);
+        return 1;
+    }
+    if (bounded_queue_init(&q2, queue_cap) != 0)
+    {
+        fprintf(stderr, "Failed to initialize bounded queues\n");
+        bounded_queue_destroy(&q1);
         if (mapped_out)
             munmap(mapped_out, total_size);
         if (mapped_in)
@@ -275,7 +287,23 @@ int run_mmap_pipeline(const char *input_path, const char *output_path, size_t nu
     }
     pthread_t *worker_tids = (pthread_t *)malloc(sizeof(pthread_t) * num_workers);
     worker_ctx_t *worker_contexts = (worker_ctx_t *)malloc(sizeof(worker_ctx_t) * num_workers);
-    assert(worker_tids != NULL && worker_contexts != NULL);
+    if (worker_tids == NULL || worker_contexts == NULL)
+    {
+        fprintf(stderr, "mmap_pipeline: failed to allocate worker structures\n");
+        if (trace_active)
+            queue_trace_stop(&trace);
+        if (mapped_out)
+            munmap(mapped_out, total_size);
+        if (mapped_in)
+            munmap(mapped_in, total_size);
+        close(fd_in);
+        close(fd_out);
+        mmap_drain_and_destroy_queue(&q1);
+        mmap_drain_and_destroy_queue(&q2);
+        free(worker_tids);
+        free(worker_contexts);
+        return 1;
+    }
 
     mmap_reader_ctx_t r_ctx = {.mapped_in = mapped_in,
                                .total_size = total_size,
@@ -293,6 +321,7 @@ int run_mmap_pipeline(const char *input_path, const char *output_path, size_t nu
         worker_contexts[i].worker_id = i;
         worker_contexts[i].num_workers = num_workers;
         worker_contexts[i].kill_after_chunks = 0;
+        worker_contexts[i].aborted = 0;
         pthread_create(&worker_tids[i], NULL, worker_thread, &worker_contexts[i]);
     }
 
@@ -322,9 +351,14 @@ int run_mmap_pipeline(const char *input_path, const char *output_path, size_t nu
         }
     }
     // Flush dirty pages and release virtual memory mappings before telemetry collection.
+    int msync_error = 0;
     if (mapped_out)
     {
-        msync(mapped_out, total_size, MS_SYNC);
+        if (msync(mapped_out, total_size, MS_SYNC) != 0)
+        {
+            perror("mmap_pipeline: msync failed");
+            msync_error = 1;
+        }
         munmap(mapped_out, total_size);
     }
     if (mapped_in)
@@ -337,7 +371,7 @@ int run_mmap_pipeline(const char *input_path, const char *output_path, size_t nu
     // Collect queue and process telemetry and export to CSV if requested.
     queue_telemetry_t q1_stats;
     queue_telemetry_t q2_stats;
-    int rc = (w_ctx.latency_failed || trace_error) ? 1 : 0;
+    int rc = (w_ctx.latency_failed || trace_error || msync_error) ? 1 : 0;
     if (!bounded_queue_get_telemetry(&q1, &q1_stats) || !bounded_queue_get_telemetry(&q2, &q2_stats))
     {
         fprintf(stderr, "Failed to collect queue telemetry\n");
@@ -349,6 +383,7 @@ int run_mmap_pipeline(const char *input_path, const char *output_path, size_t nu
         if (telemetry_collect_process(&process_stats) != 0)
         {
             fprintf(stderr, "Failed to collect process telemetry\n");
+            rc = 1;
         }
         else
         {
@@ -362,6 +397,7 @@ int run_mmap_pipeline(const char *input_path, const char *output_path, size_t nu
                 if (telemetry_export_csv(csv_path, num_workers, chunk_size, &q1_stats, &q2_stats, &process_stats) != 0)
                 {
                     fprintf(stderr, "Failed to export telemetry CSV\n");
+                    rc = 1;
                 }
             }
         }

@@ -34,6 +34,9 @@ def main():
     with (args.result_dir / "summary.csv").open() as file:
         rows = list(csv.DictReader(file))
 
+    if not rows:
+        raise RuntimeError("summary.csv contains no data rows")
+
     if len(rows) != 360:
         raise RuntimeError(
             f"Expected 360 runs, found {len(rows)}"

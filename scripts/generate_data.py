@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 import argparse
 import hashlib
@@ -63,7 +62,7 @@ def main():
         with checksum_path.open("x", encoding="utf-8") as f:
             f.write(f"{digest} *{args.output.name}\n")
 
-    except Exception:
+    except (Exception, KeyboardInterrupt):
         args.output.unlink(missing_ok=True)
         checksum_path.unlink(missing_ok=True)
         raise

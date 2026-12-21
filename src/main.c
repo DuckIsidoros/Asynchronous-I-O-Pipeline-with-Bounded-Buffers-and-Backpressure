@@ -23,8 +23,8 @@
 static void print_usage(const char *prog_name)
 {
     fprintf(stderr,
-            "Usage: %s [-i input_file] [-o output_file] [-w workers] [-q queue_cap] [-b chunk_size] [-m csv_path] [-M] "
-            "[-d delay_us] [-E] [-k chunks]\n",
+            "Usage: %s [-i input_file] [-o output_file] [-w workers] [-q queue_cap] [-b chunk_size] [-m csv_path] [-l "
+            "latency_csv] [-t trace_csv] [-M] [-S] [-d delay_us] [-E] [-k chunks]\n",
             prog_name);
     fprintf(stderr, "  -i <path>   Input file path (defaults to stdin)\n");
     fprintf(stderr, "  -o <path>   Output file path (defaults to stdout)\n");
@@ -41,7 +41,7 @@ static void print_usage(const char *prog_name)
     fprintf(stderr, "  -t <path>   Export queue occupancy trace to CSV\n");
 }
 
-static bool parse_positive_size(const char *arg, size_t *out)
+static bool parse_nonneg_ulong(const char *arg, unsigned long *out)
 {
     if (arg == NULL || !isdigit((unsigned char)arg[0]))
     {
@@ -51,7 +51,19 @@ static bool parse_positive_size(const char *arg, size_t *out)
     errno = 0;
     char *end = NULL;
     unsigned long val = strtoul(arg, &end, 10);
-    if (errno == ERANGE || end == arg || *end != '\0' || val == 0 || (unsigned long)(size_t)val != val)
+    if (errno == ERANGE || end == arg || *end != '\0')
+    {
+        return false;
+    }
+
+    *out = val;
+    return true;
+}
+
+static bool parse_positive_size(const char *arg, size_t *out)
+{
+    unsigned long val = 0;
+    if (!parse_nonneg_ulong(arg, &val) || val == 0 || (unsigned long)(size_t)val != val)
     {
         return false;
     }
@@ -138,14 +150,26 @@ int main(int argc, char *argv[])
             use_sequential = true;
             break;
         case 'd':
-            egress_delay_us = strtoul(optarg, NULL, 10);
+            if (!parse_nonneg_ulong(optarg, &egress_delay_us))
+            {
+                fprintf(stderr, "Error: invalid value for -d: '%s'\n", optarg);
+                return 1;
+            }
             break;
         case 'E':
             mock_short_write = true;
             break;
         case 'k':
-            kill_after_chunks = (size_t)strtoul(optarg, NULL, 10);
+        {
+            unsigned long val = 0;
+            if (!parse_nonneg_ulong(optarg, &val) || (unsigned long)(size_t)val != val)
+            {
+                fprintf(stderr, "Error: invalid value for -k: '%s'\n", optarg);
+                return 1;
+            }
+            kill_after_chunks = (size_t)val;
             break;
+        }
         case 'h':
         default:
             print_usage(argv[0]);
@@ -164,6 +188,11 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    if (use_mmap && (mock_short_write || kill_after_chunks != 0))
+    {
+        fprintf(stderr, "Error: -E and -k are not supported in mmap mode.\n");
+        return 1;
+    }
     if (use_sequential && (mock_short_write || kill_after_chunks != 0))
     {
         fprintf(stderr, "Error: requested option is not supported "
@@ -172,7 +201,7 @@ int main(int argc, char *argv[])
     }
     if (trace_path != NULL && use_sequential)
     {
-        fprintf(stderr, "Error: sequential moe does not use bounded queues.\n");
+        fprintf(stderr, "Error: sequential mode does not use bounded queues.\n");
         return 1;
     }
     worker_install_sigusr1_handler();
@@ -325,17 +354,32 @@ int main(int argc, char *argv[])
             if (fd_out != STDOUT_FILENO)
                 close(fd_out);
 
-            if (latency_file != NULL)
-                fclose(latency_file);
-
             return 1;
         }
     }
     bounded_queue_t q1;
     bounded_queue_t q2;
-    if (bounded_queue_init(&q1, queue_cap) != 0 || bounded_queue_init(&q2, queue_cap) != 0)
+    if (bounded_queue_init(&q1, queue_cap) != 0)
     {
         fprintf(stderr, "Failed to initialize bounded queues\n");
+        if (latency_file != NULL)
+            fclose(latency_file);
+        if (fd_in != STDIN_FILENO)
+        {
+            close(fd_in);
+        }
+        if (fd_out != STDOUT_FILENO)
+        {
+            close(fd_out);
+        }
+        return 1;
+    }
+    if (bounded_queue_init(&q2, queue_cap) != 0)
+    {
+        fprintf(stderr, "Failed to initialize bounded queues\n");
+        bounded_queue_destroy(&q1);
+        if (latency_file != NULL)
+            fclose(latency_file);
         if (fd_in != STDIN_FILENO)
         {
             close(fd_in);
@@ -365,9 +409,26 @@ int main(int argc, char *argv[])
 
     pthread_t *worker_tids = (pthread_t *)malloc(sizeof(pthread_t) * num_workers);
     worker_ctx_t *worker_contexts = (worker_ctx_t *)malloc(sizeof(worker_ctx_t) * num_workers);
-    assert(worker_tids != NULL && worker_contexts != NULL);
+    if (worker_tids == NULL || worker_contexts == NULL)
+    {
+        fprintf(stderr, "Failed to allocate worker structures\n");
+        if (trace_active)
+            queue_trace_stop(&trace);
+        if (latency_file != NULL)
+            fclose(latency_file);
+        if (fd_in != STDIN_FILENO)
+            close(fd_in);
+        if (fd_out != STDOUT_FILENO)
+            close(fd_out);
+        drain_and_destroy_queue(&q1);
+        drain_and_destroy_queue(&q2);
+        free(worker_tids);
+        free(worker_contexts);
+        return 1;
+    }
 
-    reader_ctx_t r_ctx = {.fd_in = fd_in, .chunk_size = chunk_size, .out_queue = &q1, .num_workers = num_workers};
+    reader_ctx_t r_ctx = {
+        .fd_in = fd_in, .chunk_size = chunk_size, .out_queue = &q1, .num_workers = num_workers, .read_failed = 0};
     pthread_t reader_tid;
     pthread_create(&reader_tid, NULL, reader_thread, &r_ctx);
 
@@ -379,6 +440,7 @@ int main(int argc, char *argv[])
         worker_contexts[i].worker_id = i;
         worker_contexts[i].num_workers = num_workers;
         worker_contexts[i].kill_after_chunks = kill_after_chunks;
+        worker_contexts[i].aborted = 0;
         pthread_create(&worker_tids[i], NULL, worker_thread, &worker_contexts[i]);
     }
 
@@ -388,15 +450,19 @@ int main(int argc, char *argv[])
                           .egress_delay_us = egress_delay_us,
                           .mock_short_write = mock_short_write,
                           .latency_file = latency_file,
-                          .latency_failed = false};
+                          .latency_failed = false,
+                          .write_failed = 0};
     pthread_t writer_tid;
     pthread_create(&writer_tid, NULL, writer_thread, &w_ctx);
 
     pthread_join(reader_tid, NULL);
 
+    bool worker_aborted = false;
     for (size_t i = 0; i < num_workers; ++i)
     {
         pthread_join(worker_tids[i], NULL);
+        if (worker_contexts[i].aborted)
+            worker_aborted = true;
     }
 
     pthread_join(writer_tid, NULL);
@@ -422,34 +488,39 @@ int main(int argc, char *argv[])
     }
     queue_telemetry_t q1_stats;
     queue_telemetry_t q2_stats;
+    bool telemetry_error = false;
     if (!bounded_queue_get_telemetry(&q1, &q1_stats) || !bounded_queue_get_telemetry(&q2, &q2_stats))
     {
         fprintf(stderr, "Failed to collect queue telemetry\n");
-        return 1;
-    }
-
-    process_telemetry_t process_stats;
-
-    if (telemetry_collect_process(&process_stats) != 0)
-    {
-        fprintf(stderr, "Failed to collect process telemetry\n");
+        telemetry_error = true;
     }
     else
     {
-        fprintf(stderr, "Peak RSS: %ld KiB\n", process_stats.max_rss_kb);
+        process_telemetry_t process_stats;
 
-        fprintf(stderr, "Read characters: %llu bytes\n", (unsigned long long)process_stats.rchar);
-
-        fprintf(stderr, "Write characters: %llu bytes\n", (unsigned long long)process_stats.wchar);
-
-        fprintf(stderr, "Storage read: %llu bytes\n", (unsigned long long)process_stats.read_bytes);
-
-        fprintf(stderr, "Storage write: %llu bytes\n", (unsigned long long)process_stats.write_bytes);
-        if (csv_path != NULL)
+        if (telemetry_collect_process(&process_stats) != 0)
         {
-            if (telemetry_export_csv(csv_path, num_workers, chunk_size, &q1_stats, &q2_stats, &process_stats) != 0)
+            fprintf(stderr, "Failed to collect process telemetry\n");
+            telemetry_error = true;
+        }
+        else
+        {
+            fprintf(stderr, "Peak RSS: %ld KiB\n", process_stats.max_rss_kb);
+
+            fprintf(stderr, "Read characters: %llu bytes\n", (unsigned long long)process_stats.rchar);
+
+            fprintf(stderr, "Write characters: %llu bytes\n", (unsigned long long)process_stats.wchar);
+
+            fprintf(stderr, "Storage read: %llu bytes\n", (unsigned long long)process_stats.read_bytes);
+
+            fprintf(stderr, "Storage write: %llu bytes\n", (unsigned long long)process_stats.write_bytes);
+            if (csv_path != NULL)
             {
-                fprintf(stderr, "Failed to export telemetry CSV\n");
+                if (telemetry_export_csv(csv_path, num_workers, chunk_size, &q1_stats, &q2_stats, &process_stats) != 0)
+                {
+                    fprintf(stderr, "Failed to export telemetry CSV\n");
+                    telemetry_error = true;
+                }
             }
         }
     }
@@ -469,5 +540,20 @@ int main(int argc, char *argv[])
     free(worker_tids);
     free(worker_contexts);
 
-    return (latency_error || trace_error) ? 1 : 0;
+    bool read_error = (r_ctx.read_failed != 0);
+    if (read_error)
+    {
+        fprintf(stderr, "Pipeline read failed\n");
+    }
+    bool write_error = (w_ctx.write_failed != 0);
+    if (write_error)
+    {
+        fprintf(stderr, "Pipeline write failed\n");
+    }
+    if (worker_aborted)
+    {
+        fprintf(stderr, "Pipeline aborted by worker signal\n");
+    }
+
+    return (latency_error || trace_error || telemetry_error || read_error || write_error || worker_aborted) ? 1 : 0;
 }

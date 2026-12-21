@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "bounded_queue.h"
 #include <stdlib.h>
 #include <assert.h>
@@ -22,9 +23,9 @@ static inline void assert_inv1(const bounded_queue_t *q)
 
 int bounded_queue_init(bounded_queue_t *q, size_t capacity)
 {
-    if (!q || capacity == 0)
+    if (!q || capacity == 0 || capacity > SIZE_MAX / sizeof(pipeline_block_t *))
         return -1;
-    q->slots = malloc(sizeof(pipeline_block_t *) * capacity);
+    q->slots = calloc(capacity, sizeof(pipeline_block_t *));
     if (!q->slots)
         return -1;
 

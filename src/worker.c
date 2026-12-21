@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <assert.h>
+#include <stdio.h>
 
 static volatile sig_atomic_t sigusr1_triggered = 0;
 
@@ -24,7 +25,10 @@ void worker_install_sigusr1_handler(void)
     sa.sa_handler = sigusr1_handler;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = 0;
-    sigaction(SIGUSR1, &sa, NULL);
+    if (sigaction(SIGUSR1, &sa, NULL) != 0)
+    {
+        perror("sigaction");
+    }
 }
 
 static void default_transform(chunk_t *chunk)
@@ -89,11 +93,13 @@ void *worker_thread(void *arg)
                     {
                         chunk_destroy(&sentinel);
                     }
+                    ctx->aborted = 1;
                     goto cleanup;
                 }
                 assert_single_ownership((const chunk_t *const *)&sentinel);
                 return NULL;
             }
+            ctx->aborted = 1;
             goto cleanup;
         }
     }

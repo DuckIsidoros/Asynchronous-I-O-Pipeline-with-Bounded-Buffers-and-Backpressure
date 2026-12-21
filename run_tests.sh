@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
+./build.sh
 ulimit -c 0
 ulimit -v 3145728
 
@@ -11,7 +12,7 @@ TEST_DIR=$(mktemp -d)
 cleanup() {
     rm -rf -- "$TEST_DIR"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 echo "=== Running End-to-End Pipeline Tests ==="
 
@@ -160,7 +161,7 @@ cleanup
 echo "=== OS Project #11: Utility Tests ==="
 
 TEST_DIR=$(mktemp -d)
-trap 'rm -rf -- "$TEST_DIR"' EXIT
+trap 'rm -rf -- "$TEST_DIR"' EXIT INT TERM
 
 INPUT="$TEST_DIR/input.bin"
 OUTPUT="$TEST_DIR/output.bin"

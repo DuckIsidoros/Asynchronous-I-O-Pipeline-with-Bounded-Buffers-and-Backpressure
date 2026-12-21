@@ -38,6 +38,14 @@ int run_sequential_pipeline(int fd_in, int fd_out, size_t chunk_size, unsigned l
             {
                 if (errno == EINTR)
                     continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK)
+                {
+                    struct timespec backoff = {.tv_sec = 0, .tv_nsec = 100000L};
+                    while (nanosleep(&backoff, &backoff) == -1 && errno == EINTR)
+                    {
+                    }
+                    continue;
+                }
 
                 result = -1;
                 goto cleanup;
@@ -74,6 +82,14 @@ int run_sequential_pipeline(int fd_in, int fd_out, size_t chunk_size, unsigned l
             {
                 if (errno == EINTR)
                     continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK)
+                {
+                    struct timespec backoff = {.tv_sec = 0, .tv_nsec = 100000L};
+                    while (nanosleep(&backoff, &backoff) == -1 && errno == EINTR)
+                    {
+                    }
+                    continue;
+                }
 
                 result = -1;
                 goto cleanup;

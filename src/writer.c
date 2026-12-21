@@ -75,17 +75,24 @@ static void write_chunk_payload(writer_ctx_t *ctx, chunk_t *chunk)
         }
         else if (n < 0)
         {
-            // Retry immediately on EINTR; log and break on unrecoverable errors.
+            // Retry immediately on EINTR; back off briefly on temporary unavailability.
             if (errno == EINTR)
             {
                 continue;
             }
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+            {
+                apply_egress_delay(100);
+                continue;
+            }
             perror("writer_thread: write error");
+            ctx->write_failed = 1;
             break;
         }
         else
         {
             // Break on zero-byte return from non-advancing descriptor.
+            ctx->write_failed = 1;
             break;
         }
     }
@@ -149,6 +156,11 @@ static void drain_contiguous_pending(writer_ctx_t *ctx, pending_entry_t **head, 
 
         // Free pending tracking node.
         free(curr);
+
+        if (ctx->write_failed)
+        {
+            break;
+        }
     }
 }
 
@@ -221,6 +233,12 @@ void *writer_thread(void *arg)
             // Buffer out-of-order chunk into sorted pending list until missing predecessor arrives.
             insert_pending_chunk(&pending_head, chunk);
             chunk = NULL;
+        }
+
+        if (ctx->write_failed)
+        {
+            bounded_queue_shutdown(ctx->in_queue);
+            break;
         }
 
         // Check exit condition if all sentinels arrived and pending chunks were flushed.

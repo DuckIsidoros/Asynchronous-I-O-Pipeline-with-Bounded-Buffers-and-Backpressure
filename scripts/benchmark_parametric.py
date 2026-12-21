@@ -36,6 +36,8 @@ def set_limits():
 
 
 def percentile(values, p):
+    if not values:
+        raise ValueError("Cannot compute percentile of empty sequence")
     index = math.ceil(p / 100 * len(values)) - 1
     return values[index]
 
@@ -204,6 +206,8 @@ def main():
                         end = time.perf_counter_ns()
 
                         elapsed = (end - start) / 1e9
+                        if elapsed <= 0:
+                            raise RuntimeError("Elapsed time must be positive")
 
                         subprocess.run([
                             "python3",
@@ -218,7 +222,9 @@ def main():
                         )
 
                     with metrics.open() as file:
-                        telemetry = next(csv.DictReader(file))
+                        telemetry = next(csv.DictReader(file), None)
+                    if telemetry is None:
+                        raise RuntimeError(f"Empty metrics CSV: {metrics}")
 
                     latency_stats = analyze_latency(
                         latency, expected

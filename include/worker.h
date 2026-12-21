@@ -13,6 +13,7 @@ typedef struct worker_ctx
     size_t worker_id;
     size_t num_workers;
     size_t kill_after_chunks;
+    int aborted;
 } worker_ctx_t;
 
 // Install process-wide SIGUSR1 handler for deterministic worker termination.

@@ -14,6 +14,7 @@ typedef struct writer_ctx
     bool mock_short_write;
     FILE *latency_file;
     bool latency_failed;
+    int write_failed;
 } writer_ctx_t;
 
 // Writer thread entry point consuming from queue and writing to fd_out.

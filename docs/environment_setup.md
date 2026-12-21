@@ -42,7 +42,7 @@ Run these commands on Ubuntu:
 
 ```bash
 sudo apt update
-sudo apt install -y build-essential cmake git python3 openssl time
+sudo apt install -y build-essential cmake git python3 python3-matplotlib python3-numpy openssl time
 ```
 
 The required dependencies include:

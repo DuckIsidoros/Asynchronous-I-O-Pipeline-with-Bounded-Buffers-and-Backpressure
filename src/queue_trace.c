@@ -102,6 +102,9 @@ int queue_trace_start(queue_trace_t *trace, bounded_queue_t *q1, bounded_queue_t
 
 int queue_trace_stop(queue_trace_t *trace)
 {
+    if (!trace || !trace->file)
+        return -1;
+
     atomic_store(&trace->stop, true);
 
     if (pthread_join(trace->thread, NULL) != 0)
