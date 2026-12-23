@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 import argparse
 import hashlib
@@ -11,12 +10,15 @@ CHUNK_SIZE = 1024 * 1024
 def calculate_sha256(path):
     sha256 = hashlib.sha256()
 
-    with path.open("rb") as file:
-        while True:
-            chunk = file.read(CHUNK_SIZE)
-            if not chunk:
-                break
-            sha256.update(chunk)
+    try:
+        with path.open("rb") as file:
+            while True:
+                chunk = file.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                sha256.update(chunk)
+    except OSError as exc:
+        raise SystemExit(f"Error: {exc}") from exc
 
     return sha256.hexdigest()
 

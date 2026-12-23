@@ -1,10 +1,13 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "writer.h"
-#include <unistd.h>
+#include <assert.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <assert.h>
-
+#include <telemetry.h>
+#include <time.h>
+#include <unistd.h>
 // Internal node for buffering out-of-order chunks awaiting sequential egress commit.
 typedef struct pending_entry
 {
@@ -12,11 +15,49 @@ typedef struct pending_entry
     struct pending_entry *next;
 } pending_entry_t;
 
-// Write complete chunk payload to file descriptor handling short writes and EINTR (FR-4).
-static void write_chunk_payload(int fd, chunk_t *chunk)
+// Sleep for specified microseconds using nanosleep to simulate slow egress.
+static void apply_egress_delay(unsigned long delay_us)
+{
+    if (delay_us == 0)
+    {
+        return;
+    }
+    struct timespec ts;
+    ts.tv_sec = (time_t)(delay_us / 1000000UL);
+    ts.tv_nsec = (long)((delay_us % 1000000UL) * 1000UL);
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR)
+    {
+    }
+}
+
+// Wrap write(2) with optional EINTR and short-write fault injection.
+static ssize_t mock_write_wrapper(int fd, const void *buf, size_t count, bool mock_enabled)
+{
+    if (!mock_enabled)
+    {
+        return write(fd, buf, count);
+    }
+
+    static size_t call_idx = 0;
+    call_idx++;
+    if (call_idx % 3 == 0)
+    {
+        errno = EINTR;
+        return -1;
+    }
+
+    size_t slice = (count > 64) ? 64 : count;
+    return write(fd, buf, slice);
+}
+
+// Write complete chunk payload to file descriptor handling short writes, EINTR, and egress delay (FR-4).
+static void write_chunk_payload(writer_ctx_t *ctx, chunk_t *chunk)
 {
     // Validate chunk state before initiating I/O.
     assert_chunk_valid(chunk);
+
+    // Apply synthetic egress delay if configured.
+    apply_egress_delay(ctx->egress_delay_us);
 
     // Track offset of bytes written to output descriptor.
     size_t bytes_written = 0;
@@ -24,8 +65,9 @@ static void write_chunk_payload(int fd, chunk_t *chunk)
     // Execute offset-advancing loop until entire payload is transferred.
     while (bytes_written < chunk->size)
     {
-        // Issue write system call for remaining payload slice.
-        ssize_t n = write(fd, chunk->data + bytes_written, chunk->size - bytes_written);
+        // Issue write system call (or mock fault wrapper) for remaining payload slice.
+        ssize_t n = mock_write_wrapper(ctx->fd_out, chunk->data + bytes_written, chunk->size - bytes_written,
+                                       ctx->mock_short_write);
         if (n > 0)
         {
             // Advance written byte offset.
@@ -33,18 +75,32 @@ static void write_chunk_payload(int fd, chunk_t *chunk)
         }
         else if (n < 0)
         {
-            // Retry immediately on EINTR; log and break on unrecoverable errors.
+            // Retry immediately on EINTR; back off briefly on temporary unavailability.
             if (errno == EINTR)
             {
                 continue;
             }
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+            {
+                apply_egress_delay(100);
+                continue;
+            }
             perror("writer_thread: write error");
+            ctx->write_failed = 1;
             break;
         }
         else
         {
             // Break on zero-byte return from non-advancing descriptor.
+            ctx->write_failed = 1;
             break;
+        }
+    }
+    if (ctx->latency_file != NULL && bytes_written == chunk->size)
+    {
+        if (telemetry_record_latency(ctx->latency_file, chunk->seq_id, chunk->start_ns) != 0)
+        {
+            ctx->latency_failed = true;
         }
     }
 }
@@ -79,7 +135,7 @@ static void insert_pending_chunk(pending_entry_t **head, chunk_t *chunk)
 }
 
 // Drain contiguous matching sequence chunks from pending list to output descriptor.
-static void drain_contiguous_pending(int fd, pending_entry_t **head, uint64_t *expected_seq_id)
+static void drain_contiguous_pending(writer_ctx_t *ctx, pending_entry_t **head, uint64_t *expected_seq_id)
 {
     // Flush all contiguous chunks matching expected sequential order.
     while (*head != NULL && (*head)->chunk->seq_id == *expected_seq_id)
@@ -89,7 +145,7 @@ static void drain_contiguous_pending(int fd, pending_entry_t **head, uint64_t *e
         *head = curr->next;
 
         // Commit chunk payload to destination descriptor.
-        write_chunk_payload(fd, curr->chunk);
+        write_chunk_payload(ctx, curr->chunk);
 
         // Advance expected sequence identifier.
         (*expected_seq_id)++;
@@ -100,6 +156,11 @@ static void drain_contiguous_pending(int fd, pending_entry_t **head, uint64_t *e
 
         // Free pending tracking node.
         free(curr);
+
+        if (ctx->write_failed)
+        {
+            break;
+        }
     }
 }
 
@@ -157,7 +218,7 @@ void *writer_thread(void *arg)
         if (chunk->seq_id == expected_seq_id)
         {
             // Commit payload directly if chunk arrived in expected sequential order.
-            write_chunk_payload(ctx->fd_out, chunk);
+            write_chunk_payload(ctx, chunk);
             expected_seq_id++;
 
             // Destroy committed chunk and enforce Inv4.
@@ -165,13 +226,19 @@ void *writer_thread(void *arg)
             assert_single_ownership((const chunk_t *const *)&chunk);
 
             // Flush subsequent contiguous chunks already buffered in pending list.
-            drain_contiguous_pending(ctx->fd_out, &pending_head, &expected_seq_id);
+            drain_contiguous_pending(ctx, &pending_head, &expected_seq_id);
         }
         else
         {
             // Buffer out-of-order chunk into sorted pending list until missing predecessor arrives.
             insert_pending_chunk(&pending_head, chunk);
             chunk = NULL;
+        }
+
+        if (ctx->write_failed)
+        {
+            bounded_queue_shutdown(ctx->in_queue);
+            break;
         }
 
         // Check exit condition if all sentinels arrived and pending chunks were flushed.

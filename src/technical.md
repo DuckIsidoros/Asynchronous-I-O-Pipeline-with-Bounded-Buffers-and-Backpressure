@@ -209,13 +209,14 @@ Implemented in `src/main.c`.
 
 ### Execution Flow
 
-1. Parses command line arguments (`-i`, `-o`, `-w`, `-q`, `-b`, `-m`, `-M`).
-2. When `-M` is specified, dispatches to `run_mmap_pipeline(...)`; otherwise runs the POSIX `read(2)`/`write(2)` pipeline.
-3. Initializes bounded queues `q1` and `q2` with backpressure synchronization.
-4. Spawns 1 Reader thread, `W` Worker threads, and 1 Writer thread.
-5. Synchronizes shutdown via `pthread_join` (Reader $\to$ Worker Pool $\to$ Writer).
-6. Collects queue and process telemetry and exports CSV if `-m <csv_path>` is provided.
-7. Cleans up file descriptors and destroys bounded queues via `bounded_queue_destroy`.
+1. Parses command line arguments (`-i`, `-o`, `-w`, `-q`, `-b`, `-m`, `-M`, `-d`, `-E`, `-k`).
+2. Installs the `SIGUSR1` handler via `worker_install_sigusr1_handler()`.
+3. When `-M` is specified, dispatches to `run_mmap_pipeline(...)`; otherwise runs the POSIX `read(2)`/`write(2)` pipeline.
+4. Initializes bounded queues `q1` and `q2` with backpressure synchronization.
+5. Spawns 1 Reader thread, `W` Worker threads, and 1 Writer thread.
+6. Synchronizes shutdown via `pthread_join` (Reader $\to$ Worker Pool $\to$ Writer).
+7. Collects queue and process telemetry and exports CSV if `-m <csv_path>` is provided.
+8. Cleans up file descriptors and destroys bounded queues via `bounded_queue_destroy`.
 
 ---
 
@@ -225,10 +226,18 @@ Defined in `include/mmap_pipeline.h` and implemented in `src/mmap_pipeline.c` (C
 
 ### Module APIs
 
-- `int run_mmap_pipeline(const char *input_path, const char *output_path, size_t num_workers, size_t queue_cap, size_t chunk_size, const char *csv_path);`
+- `int run_mmap_pipeline(const char *input_path, const char *output_path, size_t num_workers, size_t queue_cap, size_t chunk_size, const char *csv_path, unsigned long egress_delay_us);`
   - Validates regular seekable file paths (`S_ISREG`) for `input_path` and `output_path`.
   - Handles 0-byte files safely without calling `mmap(..., 0, ...)`.
   - Maps input (`PROT_READ`, `MAP_PRIVATE`) and pre-truncated output (`ftruncate`, `O_RDWR`, `PROT_READ | PROT_WRITE`, `MAP_SHARED`).
-  - Uses `mmap_reader_thread` to slice mapped input into `chunk_t` blocks, reuses `worker_thread` over `q1`/`q2`, and uses `mmap_writer_thread` to copy chunks directly to `seq_id * chunk_size` offsets.
+  - Uses `mmap_reader_thread` to slice mapped input into `chunk_t` blocks, reuses `worker_thread` over `q1`/`q2`, and uses `mmap_writer_thread` (with optional `egress_delay_us`) to copy chunks directly to `seq_id * chunk_size` offsets.
   - Synchronizes dirty pages with `msync(..., MS_SYNC)` and unmaps regions with `munmap`.
   - Collects `q1`, `q2`, and process telemetry and invokes `telemetry_export_csv` when `csv_path != NULL`.
+
+---
+
+## 9. In-App Adversarial Mock Injectors (C4: Section 7)
+
+- **Synthetic Egress Delay (`-d <us>`)**: `writer.c` and `mmap_pipeline.c` invoke `nanosleep` before committing each chunk to force `q2` saturation and backpressure propagation.
+- **Mock `EINTR` & Short-Write (`-E`)**: `writer.c` routes `write(2)` through `mock_write_wrapper`, returning `EINTR` every 3rd call and capping write slices to 64 bytes to exercise the FR-4 retry loop.
+- **Deterministic `SIGUSR1` Termination (`-k <n>`)**: `worker.c` sends `SIGUSR1` to worker 0 after `n` processed chunks; when `num_workers > 1`, worker 0 forwards an EOF sentinel to `q2` and exits cleanly while remaining workers drain `q1` without data loss or deadlock.

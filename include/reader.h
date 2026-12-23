@@ -11,6 +11,7 @@ typedef struct reader_ctx
     size_t chunk_size;
     bounded_queue_t *out_queue;
     size_t num_workers;
+    int read_failed;
 } reader_ctx_t;
 
 // Reader thread entry point reading from fd_in and feeding the pipeline.

@@ -1,0 +1,12 @@
+
+=== BASELINE ===
+Samples: 150
+Q1 full: 40.00%
+Q2 full: 62.86%
+Both full: 37.56%
+
+=== THROTTLED ===
+Samples: 8324
+Q1 full: 96.71%
+Q2 full: 99.52%
+Both full: 96.62%

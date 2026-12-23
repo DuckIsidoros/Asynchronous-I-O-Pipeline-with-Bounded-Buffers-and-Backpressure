@@ -13,6 +13,8 @@ typedef struct chunk
     size_t size;
     uint64_t seq_id;
     bool is_eof;
+
+    uint64_t start_ns;
 } chunk_t;
 
 static inline void assert_chunk_valid(const chunk_t *chunk)

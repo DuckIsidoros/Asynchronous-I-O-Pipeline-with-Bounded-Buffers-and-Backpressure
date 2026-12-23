@@ -25,6 +25,7 @@ venv/
 *.sha256
 *.csv
 *.log
+!evidence/*.log
 *.tmp
 
 # Editors & IDEs
@@ -37,5 +38,6 @@ venv/
 .DS_Store
 Thumbs.db
 ~$*
+
 AGENTS.md
 ARCHITECTURE.md

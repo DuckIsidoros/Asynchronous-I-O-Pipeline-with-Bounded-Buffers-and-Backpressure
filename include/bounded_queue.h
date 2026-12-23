@@ -8,9 +8,10 @@
 
 typedef struct
 {
-    uint64_t sequence_id;
-    size_t payload_len;
     uint8_t *data;
+    size_t capacity;
+    size_t payload_len;
+    uint64_t sequence_id;
 } pipeline_block_t;
 
 typedef struct

@@ -1,0 +1,33 @@
+=== Environment ===
+PRETTY_NAME="Ubuntu 24.04.5 LTS"
+7779e64 add specifications and invariants
+Generating 10 MiB...
+Output: /tmp/tmp.qruoaR6Qhl/in.bin
+SHA-256: 3984b897c2d4e00ce3b75bb314d49a94cd8fe408f45e72dc71d0c0e4bae03424
+Checksum file: /tmp/tmp.qruoaR6Qhl/in.bin.sha256
+=== TEST 1: EINTR + Short Write ===
+Peak RSS: 2756 KiB
+Read characters: 10489853 bytes
+Write characters: 10485760 bytes
+Storage read: 57344 bytes
+Storage write: 10485760 bytes
+exit=0
+3984b897c2d4e00ce3b75bb314d49a94cd8fe408f45e72dc71d0c0e4bae03424  /tmp/tmp.qruoaR6Qhl/in.bin
+3984b897c2d4e00ce3b75bb314d49a94cd8fe408f45e72dc71d0c0e4bae03424  /tmp/tmp.qruoaR6Qhl/out_e.bin
+=== TEST 2: Multi-worker Failover ===
+Peak RSS: 3400 KiB
+Read characters: 10489853 bytes
+Write characters: 10485760 bytes
+Storage read: 0 bytes
+Storage write: 10485760 bytes
+exit=0
+3984b897c2d4e00ce3b75bb314d49a94cd8fe408f45e72dc71d0c0e4bae03424  /tmp/tmp.qruoaR6Qhl/in.bin
+3984b897c2d4e00ce3b75bb314d49a94cd8fe408f45e72dc71d0c0e4bae03424  /tmp/tmp.qruoaR6Qhl/out_k.bin
+=== TEST 3: Single-worker Abort ===
+Peak RSS: 2120 KiB
+Read characters: 331772 bytes
+Write characters: 131072 bytes
+Storage read: 0 bytes
+Storage write: 131072 bytes
+Pipeline aborted by worker signal
+exit=1

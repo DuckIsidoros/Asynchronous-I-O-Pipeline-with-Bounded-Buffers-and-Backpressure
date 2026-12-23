@@ -32,7 +32,7 @@ chunk_t *chunk_create(size_t capacity, uint64_t seq_id)
     chunk->size = 0;
     chunk->seq_id = seq_id;
     chunk->is_eof = false;
-
+    chunk->start_ns = 0;
     // Validate chunk state invariants before returning.
     assert_chunk_valid(chunk);
     return chunk;
@@ -54,7 +54,7 @@ chunk_t *chunk_create_sentinel(uint64_t seq_id)
     chunk->size = 0;
     chunk->seq_id = seq_id;
     chunk->is_eof = true;
-
+    chunk->start_ns = 0;
     // Validate sentinel chunk invariants.
     assert_chunk_valid(chunk);
     return chunk;

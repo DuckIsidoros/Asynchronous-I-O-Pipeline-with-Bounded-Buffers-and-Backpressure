@@ -1,8 +1,19 @@
+#define _POSIX_C_SOURCE 200809L
 #include "reader.h"
 #include <unistd.h>
 #include <errno.h>
 #include <stdio.h>
 #include <assert.h>
+#include <time.h>
+#include <telemetry.h>
+
+static void reader_backoff_us(long us)
+{
+    struct timespec ts = {.tv_sec = 0, .tv_nsec = us * 1000L};
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR)
+    {
+    }
+}
 
 // Reader thread entry point executing the raw ingestion and packaging loop.
 void *reader_thread(void *arg)
@@ -10,6 +21,7 @@ void *reader_thread(void *arg)
     // Cast argument to reader context and validate parameters.
     reader_ctx_t *ctx = (reader_ctx_t *)arg;
     assert(ctx != NULL && ctx->out_queue != NULL && ctx->chunk_size > 0 && ctx->num_workers > 0);
+    ctx->read_failed = 0;
 
     // Initialize sequence counter for strict total ordering.
     uint64_t seq_id = 0;
@@ -20,12 +32,12 @@ void *reader_thread(void *arg)
         // Allocate next data chunk for ingestion.
         chunk_t *chunk = chunk_create(ctx->chunk_size, seq_id);
         assert(chunk != NULL);
-
+        chunk->start_ns = telemetry_now_ns();
         // Track accumulated bytes read for this chunk.
         size_t bytes_read = 0;
         bool eof_encountered = false;
 
-        // Execute robust read loop handling short reads and EINTR signals (FR-4).
+        // Execute robust read loop handling short reads, EINTR, and EAGAIN/EWOULDBLOCK (FR-4).
         while (bytes_read < ctx->chunk_size)
         {
             // Perform read system call on input descriptor.
@@ -43,19 +55,25 @@ void *reader_thread(void *arg)
             }
             else
             {
-                // Retry immediately on EINTR; abort read loop on fatal errors.
+                // Retry immediately on EINTR; back off briefly on temporary unavailability.
                 if (errno == EINTR)
                 {
                     continue;
                 }
+                if (errno == EAGAIN || errno == EWOULDBLOCK)
+                {
+                    reader_backoff_us(100);
+                    continue;
+                }
                 perror("reader_thread: read error");
+                ctx->read_failed = 1;
                 eof_encountered = true;
                 break;
             }
         }
 
-        // Push valid data chunk to queue or discard empty buffer.
-        if (bytes_read > 0)
+        // Push valid data chunk to queue or discard empty/failed buffer.
+        if (bytes_read > 0 && !ctx->read_failed)
         {
             // Set valid payload size and advance sequence identifier.
             chunk->size = bytes_read;
@@ -75,7 +93,7 @@ void *reader_thread(void *arg)
         }
         else
         {
-            // Release unused empty chunk when EOF is hit at chunk boundary.
+            // Release unused empty chunk when EOF or fatal read error occurs.
             chunk_destroy(&chunk);
         }
 
@@ -84,6 +102,12 @@ void *reader_thread(void *arg)
         {
             break;
         }
+    }
+
+    if (ctx->read_failed)
+    {
+        bounded_queue_shutdown(ctx->out_queue);
+        return NULL;
     }
 
     // Propagate exactly num_workers EOF sentinels for worker shutdown (FR-1, FR-5).
