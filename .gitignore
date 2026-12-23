@@ -25,6 +25,7 @@ venv/
 *.sha256
 *.csv
 *.log
+!evidence/*.log
 *.tmp
 
 # Editors & IDEs
